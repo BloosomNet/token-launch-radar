@@ -51,7 +51,111 @@ function copyTree(srcDir: string, dstDir: string): string[] {
   return copied;
 }
 
+function verifyWrittenBoard(boardPath: string, snapshot: ReturnType<typeof parseSnapshot>): boolean {
+  const raw = readFileSync(boardPath, 'utf8');
+  const parsed = JSON.parse(raw) as { rows?: unknown };
+  const rows = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.rows) ? parsed.rows : null;
+
+  const results: Array<{ name: string; pass: boolean; detail: string }> = [];
+  const check = (name: string, pass: boolean, detail: string): void => {
+    results.push({ name, pass, detail });
+  };
+
+  if (rows === null) {
+    check('row_count_bounds', false, 'board.json has no rows array');
+  } else {
+    check('row_count_bounds', rows.length >= 100 && rows.length <= 4000, `${rows.length} rows in [100, 4000]`);
+
+    const snapMap = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+    const seenSlugs = new Set<string>();
+    const badSlugs: string[] = [];
+    for (const r of rows as Array<Record<string, unknown>>) {
+      const slug = r?.slug;
+      const proto = typeof slug === 'string' ? snapMap.get(slug) : undefined;
+      if (
+        typeof slug !== 'string' ||
+        slug.length < 1 ||
+        slug.length > 128 ||
+        /\s/.test(slug) ||
+        seenSlugs.has(slug) ||
+        proto === undefined ||
+        proto.gecko_id !== null ||
+        proto.symbol !== null ||
+        proto.mcap_usd !== null
+      ) {
+        badSlugs.push(String(slug));
+      } else {
+        seenSlugs.add(slug);
+      }
+    }
+    check('unique_slugs', badSlugs.length === 0, badSlugs.length === 0 ? `${seenSlugs.size} unique pre-token snapshot slugs` : `invalid slugs: ${badSlugs.slice(0, 5).join(', ')}`);
+
+    const missingWl = snapshot.watchlist.filter((s) => !seenSlugs.has(s));
+    check('watchlist_coverage', missingWl.length === 0, `${snapshot.watchlist.length - missingWl.length}/${snapshot.watchlist.length} covered`);
+
+    const ranks = (rows as Array<Record<string, unknown>>).map((r) => r?.rank);
+    const validRankNums = ranks.every((rk) => typeof rk === 'number' && Number.isSafeInteger(rk) && rk >= 1 && rk <= rows.length);
+    const uniqueRankCount = new Set(ranks).size;
+    check('ranks_1_to_n', validRankNums && uniqueRankCount === rows.length, `exact 1..${rows.length} (${uniqueRankCount} unique)`);
+
+    const byRank = [...(rows as Array<Record<string, unknown>>)].sort((a, b) => Number(a.rank) - Number(b.rank));
+    let monoOk = true;
+    let monoDetail = 'non-increasing and non-constant';
+    for (let i = 0; i < byRank.length; i++) {
+      const v = byRank[i]?.implied_value_usd;
+      if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1 || v > 100_000_000_000_000) {
+        monoOk = false;
+        monoDetail = `invalid implied_value_usd at rank ${String(byRank[i]?.rank)}`;
+        break;
+      }
+      if (i > 0 && v > (byRank[i - 1]!.implied_value_usd as number)) {
+        monoOk = false;
+        monoDetail = `value increased from rank ${String(byRank[i - 1]?.rank)} to ${String(byRank[i]?.rank)}`;
+        break;
+      }
+    }
+    if (monoOk && byRank.length >= 2 && byRank[0]!.implied_value_usd === byRank[byRank.length - 1]!.implied_value_usd) {
+      monoOk = false;
+      monoDetail = 'all implied_value_usd values are equal';
+    }
+    check('implied_value_monotonic', monoOk, monoDetail);
+
+    let stepsOk = true;
+    let stepsDetail = 'all rows have 3..12 steps of 20..600 trimmed chars';
+    for (const r of rows as Array<Record<string, unknown>>) {
+      if (typeof r?.name !== 'string' || r.name.trim().length === 0) {
+        stepsOk = false;
+        stepsDetail = `empty name on ${String(r?.slug)}`;
+        break;
+      }
+      const steps = r?.farm_steps;
+      if (!Array.isArray(steps) || steps.length < 3 || steps.length > 12) {
+        stepsOk = false;
+        stepsDetail = `${String(r?.slug)} has ${Array.isArray(steps) ? steps.length : 'non-array'} farm_steps`;
+        break;
+      }
+      for (const s of steps) {
+        if (typeof s !== 'string' || s.trim().length < 20 || s.trim().length > 600) {
+          stepsOk = false;
+          stepsDetail = `${String(r?.slug)} has invalid farm step length`;
+          break;
+        }
+      }
+      if (!stepsOk) break;
+    }
+    check('farm_steps_bounds', stepsOk, stepsDetail);
+  }
+
+  let allPassed = true;
+  for (const r of results) {
+    if (!r.pass) allPassed = false;
+    process.stdout.write(`${r.pass ? 'PASS' : 'FAIL'} ${r.name}: ${r.detail}\n`);
+  }
+  return allPassed;
+}
+
 function main(): void {
+  const verifyMode = process.argv.includes('--verify');
   const inputArg = readFlag('input', '/input');
   const snapshotPath = inputArg.endsWith('.json') ? inputArg : join(inputArg, 'snapshot.json');
   if (!existsSync(snapshotPath)) {
@@ -100,6 +204,11 @@ function main(): void {
     `token-radar: scanned=${snapshot.protocols.length} watchlist=${snapshot.watchlist.length} board=${board.length} early=${radar.early_size} live=${radar.live_token_total}\n` +
       `token-radar: wrote board.json, data.js, dashboard (${dashFiles.length} files), screenshots (${shotFiles.length} files)${dossierWritten ? ', dossier.json' : ''}\n`,
   );
+
+  if (verifyMode) {
+    const ok = verifyWrittenBoard(join(outDir, 'board.json'), snapshot);
+    if (!ok) process.exit(1);
+  }
 }
 
 main();
