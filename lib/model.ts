@@ -1,18 +1,25 @@
-// Token Launch Radar — empirical-Bayes sector valuation model, board selection,
-// programmatic farm-plan generator, and static data serializer.
+// Token Launch Radar — two-model blended valuation (empirical-Bayes sector
+// multiples + log-log TVL regression), board selection, programmatic farm-plan
+// generator, and static data serializer.
 //
 // Model overview (stated in the dashboard and audited per row):
-//   1. deriveCategoryMultiples(snapshot):
+//   1. Model A — deriveCategoryMultiples(snapshot):
 //      Computes mcap_usd / tvl_usd across all live token-bearing non-CEX protocols,
 //      takes the global median, and shrinks each category's median toward the global
 //      median with prior weight PRIOR_WEIGHT = 4, bounded to [MIN_MULT, MAX_MULT].
-//   2. computeMomentumFactor(change7d):
-//      Clamps 7d TVL change to [-60%, +120%] and applies 1 + 0.35 * tanh(g / 45).
-//   3. computeMaturityFactor(ageDays):
-//      Uses listed_at days vs as_of (default 365 if unknown) in
-//      0.70 + 0.45 * (1 - exp(-ageDays / 420)).
-//   4. evaluateProtocol(protocol, asOf, multiples):
-//      implied_value_usd = max(1, round(tvl_usd * catMult * momentum * maturity)).
+//      Model A value = tvl_usd * category multiple.
+//   2. Model B — fitLogLogRegression(snapshot):
+//      Ordinary least squares of log(mcap_usd) on log(tvl_usd) over the same live
+//      cohort, plus a per-category intercept offset shrunk toward zero with the
+//      same prior weight and clamped to +/-1.5 log units. Model B value =
+//      exp(intercept + category offset + slope * log(tvl_usd)).
+//   3. Blend: geometric mean of the two model values (weights 0.5 / 0.5), then a
+//      capped chain-count distribution factor, the momentum factor
+//      (1 + 0.35 * tanh(clamped 7d change / 45)) and the maturity factor
+//      (0.70 + 0.45 * (1 - exp(-ageDays / 420))).
+//   4. Confidence band: the 10th/90th percentiles of Model B's full-model
+//      residuals (with category offsets) become multiplicative band bounds, so
+//      band_low <= implied_value_usd <= band_high holds for every row.
 
 export interface SnapshotProtocol {
   slug: string;
@@ -57,11 +64,17 @@ export interface ModelConfig {
   maturity_span: number;
   maturity_half_life: number;
   unknown_age_days: number;
+  blend_weight_a: number;
+  blend_weight_b: number;
+  chain_factor_per_chain: number;
+  chain_factor_max_extra_chains: number;
+  regression_prior_weight: number;
+  regression_offset_clamp: number;
   global_median_multiple: number;
 }
 
 export const DEFAULT_CONFIG: Omit<ModelConfig, 'global_median_multiple'> = {
-  version: 'bayes-sector-v1',
+  version: 'blend-v2',
   prior_weight: 4,
   min_multiple: 0.08,
   max_multiple: 1.5,
@@ -75,6 +88,12 @@ export const DEFAULT_CONFIG: Omit<ModelConfig, 'global_median_multiple'> = {
   maturity_span: 0.45,
   maturity_half_life: 420,
   unknown_age_days: 365,
+  blend_weight_a: 0.5,
+  blend_weight_b: 0.5,
+  chain_factor_per_chain: 0.03,
+  chain_factor_max_extra_chains: 5,
+  regression_prior_weight: 4,
+  regression_offset_clamp: 1.5,
 };
 
 export const BOARD_TARGET = 240;
@@ -91,11 +110,34 @@ export interface ValuationBreakdown {
   category_key: string;
   category_multiple: number;
   category_sample_size: number;
+  model_a_value_usd: number;
+  model_b_value_usd: number;
+  chain_count: number;
+  chain_factor: number;
   growth_pct: number;
   momentum_factor: number;
   age_days: number | null;
   effective_age_days: number;
   maturity_factor: number;
+  band_low_usd: number;
+  band_high_usd: number;
+}
+
+export interface CategoryOffset {
+  category: string;
+  sample_size: number;
+  offset: number;
+}
+
+export interface RegressionFit {
+  intercept: number;
+  slope: number;
+  r2: number;
+  sample_size: number;
+  band_low_mult: number;
+  band_high_mult: number;
+  offsets: Map<string, CategoryOffset>;
+  offset_list: CategoryOffset[];
 }
 
 export interface BoardRow {
@@ -113,6 +155,8 @@ export interface BoardRow {
   on_watchlist: boolean;
   age_days: number | null;
   implied_value_usd: number;
+  implied_low_usd: number;
+  implied_high_usd: number;
   model: ValuationBreakdown;
   farm_steps: string[];
 }
@@ -129,8 +173,13 @@ export interface RadarRow {
   age_days: number | null;
   on_watchlist: boolean;
   implied_value_usd: number;
+  implied_low_usd: number;
+  implied_high_usd: number;
   category_multiple: number;
   category_sample_size: number;
+  model_a_value_usd: number;
+  model_b_value_usd: number;
+  chain_factor: number;
   momentum_factor: number;
   maturity_factor: number;
   farm_details: FarmStepDetail[];
@@ -159,6 +208,15 @@ export interface RadarDataset {
   early_size: number;
   config: ModelConfig;
   category_multiples: CategoryMultiple[];
+  regression: {
+    intercept: number;
+    slope: number;
+    r2: number;
+    sample_size: number;
+    band_low_mult: number;
+    band_high_mult: number;
+    category_offsets: CategoryOffset[];
+  };
   rows: RadarRow[];
   live_benchmarks: LiveBenchmarkRow[];
 }
@@ -324,6 +382,109 @@ export function deriveCategoryMultiples(
   return { globalMedian: round4(globalMedian), byCategory, list };
 }
 
+function quantileSorted(sorted: number[], q: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.floor(q * (sorted.length - 1));
+  return sorted[idx]!;
+}
+
+/**
+ * Model B: OLS fit of log(mcap_usd) on log(tvl_usd) over the live token-bearing
+ * non-CEX cohort, with per-category intercept offsets shrunk toward zero
+ * (prior weight = regression_prior_weight, clamped to +/-regression_offset_clamp).
+ * The confidence-band multipliers come from the 10th/90th percentiles of the
+ * full-model residuals, forced to bracket 1.0 so low <= estimate <= high.
+ */
+export function fitLogLogRegression(snapshot: Snapshot): RegressionFit {
+  const cohort = snapshot.protocols.filter(
+    (p) => !hasNoRecordedToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX',
+  );
+  const n = cohort.length;
+  if (n < 8) {
+    return {
+      intercept: 0,
+      slope: 1,
+      r2: 0,
+      sample_size: n,
+      band_low_mult: 1,
+      band_high_mult: 1,
+      offsets: new Map(),
+      offset_list: [],
+    };
+  }
+
+  const xs = cohort.map((p) => Math.log(p.tvl_usd));
+  const ys = cohort.map((p) => Math.log(p.mcap_usd!));
+  const meanX = xs.reduce((s, v) => s + v, 0) / n;
+  const meanY = ys.reduce((s, v) => s + v, 0) / n;
+  let cov = 0;
+  let varX = 0;
+  let varY = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = xs[i]! - meanX;
+    const dy = ys[i]! - meanY;
+    cov += dx * dy;
+    varX += dx * dx;
+    varY += dy * dy;
+  }
+  const slope = varX > 0 ? cov / varX : 1;
+  const intercept = meanY - slope * meanX;
+  const r2 = varX > 0 && varY > 0 ? (cov * cov) / (varX * varY) : 0;
+
+  // Per-category residual means, shrunk toward zero.
+  const residByCat = new Map<string, number[]>();
+  for (let i = 0; i < n; i++) {
+    const key = cohort[i]!.category ?? 'Uncategorized';
+    const resid = ys[i]! - (intercept + slope * xs[i]!);
+    const arr = residByCat.get(key);
+    if (arr === undefined) residByCat.set(key, [resid]);
+    else arr.push(resid);
+  }
+  const allCategories = new Set<string>();
+  for (const p of snapshot.protocols) allCategories.add(p.category ?? 'Uncategorized');
+  for (const key of residByCat.keys()) allCategories.add(key);
+
+  const offsets = new Map<string, CategoryOffset>();
+  for (const category of [...allCategories].sort(byCodeUnit)) {
+    const samples = residByCat.get(category) ?? [];
+    if (samples.length === 0) {
+      offsets.set(category, { category, sample_size: 0, offset: 0 });
+      continue;
+    }
+    const meanResid = samples.reduce((s, v) => s + v, 0) / samples.length;
+    const shrunk = (samples.length * meanResid) / (samples.length + DEFAULT_CONFIG.regression_prior_weight);
+    offsets.set(category, {
+      category,
+      sample_size: samples.length,
+      offset: round4(clamp(shrunk, -DEFAULT_CONFIG.regression_offset_clamp, DEFAULT_CONFIG.regression_offset_clamp)),
+    });
+  }
+
+  const fullResiduals = cohort.map((p, i) => {
+    const key = p.category ?? 'Uncategorized';
+    const off = offsets.get(key)?.offset ?? 0;
+    return ys[i]! - (intercept + off + slope * xs[i]!);
+  });
+  const sortedResid = [...fullResiduals].sort((a, b) => a - b);
+  const bandLowMult = Math.min(1, Math.exp(quantileSorted(sortedResid, 0.1)));
+  const bandHighMult = Math.max(1, Math.exp(quantileSorted(sortedResid, 0.9)));
+
+  const offsetList = [...offsets.values()].sort(
+    (a, b) => b.sample_size - a.sample_size || byCodeUnit(a.category, b.category),
+  );
+
+  return {
+    intercept: round4(intercept),
+    slope: round4(slope),
+    r2: round4(r2),
+    sample_size: n,
+    band_low_mult: round4(bandLowMult),
+    band_high_mult: round4(bandHighMult),
+    offsets,
+    offset_list: offsetList,
+  };
+}
+
 /** Smooth bounded 7-day momentum multiplier: 1 + 0.35 * tanh(clamped_change_7d / 45). */
 export function computeMomentumFactor(change7d: number | null): { growthPct: number; factor: number } {
   const raw = change7d === null || !Number.isFinite(change7d) ? 0 : change7d;
@@ -339,12 +500,19 @@ export function computeMaturityFactor(ageDays: number | null): { effectiveAge: n
   return { effectiveAge, factor: round4(factor) };
 }
 
+/** Capped distribution-readiness factor from the protocol's own chain count. */
+export function computeChainFactor(chainCount: number): number {
+  const extra = Math.min(Math.max(chainCount - 1, 0), DEFAULT_CONFIG.chain_factor_max_extra_chains);
+  return round4(1 + DEFAULT_CONFIG.chain_factor_per_chain * extra);
+}
+
 /** Evaluate a single pre-token protocol into its implied launch FDV and breakdown. */
 export function evaluateProtocol(
   protocol: SnapshotProtocol,
   asOf: string,
   byCategory: Map<string, CategoryMultiple>,
   fallbackMultiple: number,
+  regression: RegressionFit,
 ): { impliedValueUsd: number; breakdown: ValuationBreakdown } {
   const catKey = protocol.category ?? 'Uncategorized';
   const catInfo = byCategory.get(catKey);
@@ -355,8 +523,26 @@ export function evaluateProtocol(
   const ageDays = computeAgeDays(asOf, protocol.listed_at);
   const { effectiveAge, factor: maturityFactor } = computeMaturityFactor(ageDays);
 
-  const rawImplied = protocol.tvl_usd * catMult * momentumFactor * maturityFactor;
+  // Model A: sector multiple applied to TVL. Model B: log-log regression with
+  // the category's shrunk intercept offset. Blend geometrically by config weights.
+  const modelAValue = protocol.tvl_usd * catMult;
+  const catOffset = regression.offsets.get(catKey)?.offset ?? 0;
+  const modelBValue =
+    protocol.tvl_usd > 0
+      ? Math.exp(regression.intercept + catOffset + regression.slope * Math.log(protocol.tvl_usd))
+      : modelAValue;
+  const wA = DEFAULT_CONFIG.blend_weight_a;
+  const wB = DEFAULT_CONFIG.blend_weight_b;
+  const blended =
+    modelAValue > 0 && modelBValue > 0
+      ? Math.exp(wA * Math.log(modelAValue) + wB * Math.log(modelBValue))
+      : modelAValue;
+
+  const chainFactor = computeChainFactor(protocol.chains.length);
+  const rawImplied = blended * chainFactor * momentumFactor * maturityFactor;
   const impliedValueUsd = Math.min(100_000_000_000_000, Math.max(1, Math.round(rawImplied)));
+  const bandLowUsd = Math.max(1, Math.round(impliedValueUsd * regression.band_low_mult));
+  const bandHighUsd = Math.min(100_000_000_000_000, Math.max(bandLowUsd, Math.round(impliedValueUsd * regression.band_high_mult)));
 
   return {
     impliedValueUsd,
@@ -364,11 +550,17 @@ export function evaluateProtocol(
       category_key: catKey,
       category_multiple: catMult,
       category_sample_size: sampleSize,
+      model_a_value_usd: Math.round(modelAValue),
+      model_b_value_usd: Math.round(modelBValue),
+      chain_count: protocol.chains.length,
+      chain_factor: chainFactor,
       growth_pct: growthPct,
       momentum_factor: momentumFactor,
       age_days: ageDays,
       effective_age_days: effectiveAge,
       maturity_factor: maturityFactor,
+      band_low_usd: bandLowUsd,
+      band_high_usd: bandHighUsd,
     },
   };
 }
@@ -659,40 +851,40 @@ export function buildFarmPlan(p: SnapshotProtocol, ageDays: number | null): Farm
     );
   }
 
-  // Step 4: Momentum & TVL-risk / Timing step
-  if (p.change_7d !== null && p.change_7d > 12) {
-    steps.push(
-      formatStep(
-        `${p.name} TVL grew +${p.change_7d.toFixed(1)}% in 7d; enter early before epoch caps fill and hold at least ${holdDays} days to avoid points dilution.`,
-        `$${cap} locked during window`,
-        `${holdDays} days hold`,
-      ),
-    );
-  } else if (p.change_7d !== null && p.change_7d < -10) {
-    steps.push(
-      formatStep(
-        `${p.name} saw ${p.change_7d.toFixed(1)}% 7d outflow; test a small withdrawal first, size conservatively at $${cap}, and keep holding ${holdDays} days.`,
-        `0 extra cost (risk check)`,
-        `${holdDays} days + 5 min check`,
-      ),
-    );
+  // Step 4: Points-program likelihood for this category, sized to the TVL tier.
+  const tierNote = p.tvl_usd >= 250_000_000
+    ? 'whale-tier TVL means epochs fill fast, so consistency beats size'
+    : p.tvl_usd >= 50_000_000
+      ? 'mid-tier TVL means steady weekly activity usually outranks one large deposit'
+      : 'retail-tier TVL means duration and streaks matter more than position size';
+  let likelihood: string;
+  if (cat.includes('lending') || cat.includes('cdp') || cat.includes('dex') || cat.includes('derivative') || cat.includes('perps')) {
+    likelihood = `Points-program likelihood for ${p.name} is HIGH: ${p.category ?? 'this category'} protocols historically convert exactly this usage (supply, borrow, or volume on ${primary}) into points seasons before a token launch`;
+  } else if (cat.includes('yield') || cat.includes('staking') || cat.includes('restak') || cat.includes('risk curator') || cat.includes('liquidity')) {
+    likelihood = `Points-program likelihood for ${p.name} is MODERATE-HIGH: ${p.category ?? 'this category'} protocols usually reward time-weighted balances on ${primary}, so an unbroken ${holdDays}-day hold is the metric most likely to be snapshotted`;
+  } else if (cat.includes('bridge') || cat.includes('prediction') || cat.includes('rwa')) {
+    likelihood = `Points-program likelihood for ${p.name} is MODERATE: ${p.category ?? 'this category'} launches often skip formal points and allocate on raw usage history instead, so clean organic transactions on ${primary} are the asset being built`;
   } else {
-    const maturityNote = ageDays !== null && ageDays >= 540
-      ? `mature (${ageDays}d pre-token) so multi-snapshot consistency matters`
-      : `early-stage so longer duration earns higher loyalty weight`;
-    steps.push(
-      formatStep(
-        `Hold the ${p.name} position continuously for ${holdDays}+ days; the protocol is ${maturityNote}.`,
-        `$${cap} opportunity cost`,
-        `${holdDays} days`,
-      ),
-    );
+    likelihood = `Points-program likelihood for ${p.name} is SPECULATIVE: no public program for ${p.category ?? 'this category'} yet, so treat the $${cap} position as optionality and keep every action on ${primary} verifiable onchain`;
   }
-
-  // Step 5: Governance / Verification & Exit Log
   steps.push(
     formatStep(
-      `Join ${p.name}'s official announcements/governance channel, verify snapshot eligibility directly from its app, and record tx hashes for tax/unwind tracking.`,
+      `${likelihood}; ${tierNote}.`,
+      `$${cap} committed capital`,
+      `${holdDays} days tracked`,
+    ),
+  );
+
+  // Step 5: Exit / claim timing keyed to the protocol's maturity factor.
+  const { factor: matFactor } = computeMaturityFactor(ageDays);
+  const exitNote = matFactor >= 1.05
+    ? `${p.name}'s maturity factor is ${matFactor.toFixed(2)} (long pre-token history), which historically means snapshot-based allocation: do not unwind before an official claim window opens, then exit in 2-3 tranches over a week to avoid signaling a full dump`
+    : matFactor >= 0.9
+      ? `${p.name}'s maturity factor is ${matFactor.toFixed(2)} (mid-age), so a points season is more likely than an instant snapshot: keep the position live through at least one full season and claim only inside the official app when a window is announced`
+      : `${p.name}'s maturity factor is ${matFactor.toFixed(2)} (young protocol), so expect a longer runway: review quarterly, and only exit early if TVL falls 40%+ from entry or the team confirms no token is planned`;
+  steps.push(
+    formatStep(
+      `${exitNote}. Verify eligibility only in ${p.name}'s official app, record every tx hash, and never pay third-party claim fees.`,
       '$0 (never pay third-party claim fees)',
       '10 min final audit',
     ),
@@ -715,6 +907,7 @@ function isCleanEarlyCandidate(p: SnapshotProtocol): boolean {
 /** Build the complete ranked board and compact dashboard dataset from a parsed snapshot. */
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarDataset } {
   const { globalMedian, byCategory, list: categoryMultiples } = deriveCategoryMultiples(snapshot);
+  const regression = fitLogLogRegression(snapshot);
   const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const watchlistSet = new Set(snapshot.watchlist);
 
@@ -730,7 +923,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     .filter((p) => !selected.has(p.slug) && p.tvl_usd < snapshot.floor_usd && isCleanEarlyCandidate(p))
     .map((p) => ({
       p,
-      evalResult: evaluateProtocol(p, snapshot.as_of, byCategory, globalMedian),
+      evalResult: evaluateProtocol(p, snapshot.as_of, byCategory, globalMedian, regression),
     }))
     .sort((a, b) => b.evalResult.impliedValueUsd - a.evalResult.impliedValueUsd || b.p.tvl_usd - a.p.tvl_usd || byCodeUnit(a.p.slug, b.p.slug));
 
@@ -740,7 +933,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   }
 
   const scored = [...selected.values()].map((p) => {
-    const { impliedValueUsd, breakdown } = evaluateProtocol(p, snapshot.as_of, byCategory, globalMedian);
+    const { impliedValueUsd, breakdown } = evaluateProtocol(p, snapshot.as_of, byCategory, globalMedian, regression);
     const farmDetails = buildFarmPlan(p, breakdown.age_days);
     return { p, impliedValueUsd, breakdown, farmDetails };
   });
@@ -767,6 +960,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     on_watchlist: watchlistSet.has(item.p.slug),
     age_days: item.breakdown.age_days,
     implied_value_usd: item.impliedValueUsd,
+    implied_low_usd: item.breakdown.band_low_usd,
+    implied_high_usd: item.breakdown.band_high_usd,
     model: item.breakdown,
     farm_steps: item.farmDetails.map((s) => s.text),
   }));
@@ -783,8 +978,13 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     age_days: item.breakdown.age_days,
     on_watchlist: watchlistSet.has(item.p.slug),
     implied_value_usd: item.impliedValueUsd,
+    implied_low_usd: item.breakdown.band_low_usd,
+    implied_high_usd: item.breakdown.band_high_usd,
     category_multiple: item.breakdown.category_multiple,
     category_sample_size: item.breakdown.category_sample_size,
+    model_a_value_usd: item.breakdown.model_a_value_usd,
+    model_b_value_usd: item.breakdown.model_b_value_usd,
+    chain_factor: item.breakdown.chain_factor,
     momentum_factor: item.breakdown.momentum_factor,
     maturity_factor: item.breakdown.maturity_factor,
     farm_details: item.farmDetails,
@@ -823,6 +1023,15 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       global_median_multiple: globalMedian,
     },
     category_multiples: categoryMultiples,
+    regression: {
+      intercept: regression.intercept,
+      slope: regression.slope,
+      r2: regression.r2,
+      sample_size: regression.sample_size,
+      band_low_mult: regression.band_low_mult,
+      band_high_mult: regression.band_high_mult,
+      category_offsets: regression.offset_list,
+    },
     rows: radarRows,
     live_benchmarks: liveBenchmarks,
   };
@@ -863,6 +1072,23 @@ export function verifyBoardGate(board: BoardRow[], snapshot: Snapshot): string |
     }
     if (i > 0 && row.implied_value_usd > board[i - 1]!.implied_value_usd) {
       return `implied_value_usd increased from rank ${board[i - 1]!.rank} to ${row.rank}`;
+    }
+    if (
+      !Number.isSafeInteger(row.implied_low_usd) ||
+      !Number.isSafeInteger(row.implied_high_usd) ||
+      row.implied_low_usd < 1 ||
+      row.implied_low_usd > row.implied_value_usd ||
+      row.implied_high_usd < row.implied_value_usd
+    ) {
+      return `confidence band does not bracket implied_value_usd on ${row.slug}`;
+    }
+    if (
+      !Number.isFinite(row.model.model_a_value_usd) ||
+      !Number.isFinite(row.model.model_b_value_usd) ||
+      row.model.model_a_value_usd <= 0 ||
+      row.model.model_b_value_usd <= 0
+    ) {
+      return `non-finite model blend inputs on ${row.slug}`;
     }
     if (row.farm_steps.length < 3 || row.farm_steps.length > 12) {
       return `${row.slug} has ${row.farm_steps.length} farm_steps`;
