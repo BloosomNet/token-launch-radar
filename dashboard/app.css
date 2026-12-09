@@ -743,6 +743,57 @@ table.radar-table {
   color: var(--text-2);
 }
 
+.cmp-btn {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 3px 8px;
+  margin-left: 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.cmp-btn:hover { border-color: var(--accent); color: var(--accent); }
+.cmp-btn.in-compare { background: var(--accent-bg); color: var(--accent); border-color: var(--accent); }
+
+.compare-tray {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  font-size: 13px;
+}
+.cmp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.cmp-x {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.scatter-svg { width: 100%; height: auto; display: block; }
+.cmp-table td:first-child { color: var(--text-2); white-space: nowrap; }
+.cmp-table td { vertical-align: top; }
+
 @media (max-width: 980px) {
   .kpi-grid, .model-factors, .eq-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .panel-grid { grid-template-columns: 1fr; }

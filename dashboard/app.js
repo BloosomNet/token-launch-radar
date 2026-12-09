@@ -9,7 +9,7 @@
   }
 
   const state = {
-    tab: 'board', // 'board' | 'live' | 'model'
+    tab: 'board', // 'board' | 'live' | 'model' | 'compare'
     search: '',
     category: 'ALL',
     chain: 'ALL',
@@ -17,6 +17,7 @@
     sortKey: 'rank',
     sortDir: 'asc',
     selectedSlug: null,
+    compareSlugs: [],
     checkedSteps: Object.create(null),
     simPrior: radar.config.prior_weight,
     simMomAmp: radar.config.momentum_amplitude,
@@ -154,7 +155,8 @@
           <nav class="tabs" aria-label="Views">
             <button class="tab-btn${state.tab === 'board' ? ' active' : ''}" data-tab="board">Launch Board (${radar.board_size})</button>
             <button class="tab-btn${state.tab === 'live' ? ' active' : ''}" data-tab="live">Live Comps (${radar.live_token_total})</button>
-            <button class="tab-btn${state.tab === 'model' ? ' active' : ''}" data-tab="model">Valuation Model</button>
+            <button class="tab-btn${state.tab === 'model' ? ' active' : ''}" data-tab="model">Model Lab</button>
+            <button class="tab-btn${state.tab === 'compare' ? ' active' : ''}" data-tab="compare">Compare (${state.compareSlugs.length}/3)</button>
           </nav>
         </div>
       </header>
@@ -191,28 +193,29 @@
 
   function renderModelSummaryStrip() {
     const c = radar.config;
+    const reg = radar.regression;
     return `
       <section class="model-banner" aria-label="How the radar values a launch">
         <div class="model-banner-head">
           <span class="model-banner-title">How the radar values a launch (${esc(c.version)})</span>
-          <code class="model-eq">Implied FDV = TVL × Sector Multiple × 7d Momentum × Maturity</code>
+          <code class="model-eq">Implied FDV = Blend(Model A, Model B) × Chains × 7d Momentum × Maturity</code>
         </div>
         <div class="model-factors">
           <div class="factor-chip">
-            <strong>1. Sector Multiple</strong>
-            <span>Empirical-Bayes median Mcap/TVL of live peers per category shrunk toward ${fmtMult(c.global_median_multiple)} (k=${c.prior_weight}), clamped [${c.min_multiple}x, ${c.max_multiple}x].</span>
+            <strong>1. Model A — Sector Multiple</strong>
+            <span>Empirical-Bayes median Mcap/TVL of live peers per category shrunk toward ${fmtMult(c.global_median_multiple)} (k=${c.prior_weight}), clamped [${c.min_multiple}x, ${c.max_multiple}x], times TVL.</span>
           </div>
           <div class="factor-chip">
-            <strong>2. 7d TVL Momentum</strong>
-            <span>1 + ${c.momentum_amplitude}·tanh(clamped_7d / ${c.momentum_scale}) over [${c.growth_floor}%, +${c.growth_cap}%], rewarding real inflows without spike blowups.</span>
+            <strong>2. Model B — TVL Regression</strong>
+            <span>log(FDV) = ${reg.intercept.toFixed(2)} + ${reg.slope.toFixed(2)}·log(TVL) + category offset, fit on ${reg.sample_size} live launches (R² ${reg.r2.toFixed(2)}). Blend is the geometric mean, weights ${c.blend_weight_a}/${c.blend_weight_b}.</span>
           </div>
           <div class="factor-chip">
-            <strong>3. Pre-Token Maturity</strong>
-            <span>${c.maturity_base} + ${c.maturity_span}·(1 − exp(−age/${c.maturity_half_life})) from listed_at days (${c.unknown_age_days}d if unknown).</span>
+            <strong>3. Chains, Momentum, Maturity</strong>
+            <span>Chain factor 1 + ${c.chain_factor_per_chain}×extra chains (cap +${(c.chain_factor_per_chain * c.chain_factor_max_extra_chains).toFixed(2)}); momentum 1 + ${c.momentum_amplitude}·tanh(7d/${c.momentum_scale}); maturity ${c.maturity_base} + ${c.maturity_span}·(1 − exp(−age/${c.maturity_half_life})).</span>
           </div>
           <div class="factor-chip">
-            <strong>4. Strict Token Separation</strong>
-            <span>Only protocols with null gecko_id, symbol &amp; mcap_usd are ranked. Click any row or "Farm" for full math + steps.</span>
+            <strong>4. Confidence Band</strong>
+            <span>From Model B residual percentiles (×${reg.band_low_mult.toFixed(2)} / ×${reg.band_high_mult.toFixed(2)}). Only protocols with null gecko_id, symbol &amp; mcap_usd are ranked. Click a row for full math + steps.</span>
           </div>
         </div>
       </section>
@@ -232,7 +235,7 @@
       .join('');
 
     const rowsHtml = visible.length === 0
-      ? `<tr><td colspan="9" class="empty-state">No pre-token protocols match the current filters.</td></tr>`
+      ? `<tr><td colspan="10" class="empty-state">No pre-token protocols match the current filters.</td></tr>`
       : visible.map((r) => {
           const barPct = Math.max(3, Math.round((r.implied_value_usd / maxImplied) * 100));
           const chainsShown = r.chains.slice(0, 2).map((c) => `<span class="chain-tag">${esc(c)}</span>`).join('');
@@ -240,6 +243,8 @@
           const badge = r.on_watchlist
             ? '<span class="badge badge-wl" title="Watchlist >= $50M TVL">WL</span>'
             : '<span class="badge badge-early" title="Early pre-token < $50M TVL">EARLY</span>';
+          const uncertainty = r.implied_low_usd > 0 ? (r.implied_high_usd / r.implied_low_usd).toFixed(1) + '×' : '—';
+          const inCompare = state.compareSlugs.includes(r.slug);
           return `
             <tr data-slug="${esc(r.slug)}" class="${state.selectedSlug === r.slug ? 'selected-row' : ''}">
               <td class="rank-num${r.rank <= 10 ? ' rank-top' : ''}">#${r.rank}</td>
@@ -261,13 +266,30 @@
                 ${fmtUsd(r.implied_value_usd)}
                 <div class="val-bar-track"><div class="val-bar-fill" style="width:${barPct}%"></div></div>
               </td>
-              <td class="num"><button class="farm-btn" type="button" data-open="${esc(r.slug)}">Farm (${r.farm_details.length})</button></td>
+              <td class="num mono-val" title="Confidence band ${fmtUsd(r.implied_low_usd)} – ${fmtUsd(r.implied_high_usd)}">${uncertainty}</td>
+              <td class="num">
+                <button class="farm-btn" type="button" data-open="${esc(r.slug)}">Farm (${r.farm_details.length})</button>
+                <button class="cmp-btn${inCompare ? ' in-compare' : ''}" type="button" data-cmp="${esc(r.slug)}" title="Add to comparison (max 3)">${inCompare ? 'Cmp ✓' : 'Cmp +'}</button>
+              </td>
             </tr>
           `;
         }).join('');
 
+    const compareTray = state.compareSlugs.length === 0 ? '' : `
+      <section class="compare-tray" aria-label="Comparison selection">
+        <span>Comparing:</span>
+        ${state.compareSlugs.map((s) => {
+          const cr = rowBySlug.get(s);
+          return `<span class="cmp-chip">${esc(cr ? cr.name : s)} <button type="button" class="cmp-x" data-uncmp="${esc(s)}" aria-label="Remove">×</button></span>`;
+        }).join('')}
+        <button type="button" class="farm-btn" data-tab="compare">View comparison</button>
+        <button type="button" class="reset-btn" id="cmpClearBtn">Clear</button>
+      </section>
+    `;
+
     return `
       ${renderModelSummaryStrip()}
+      ${compareTray}
       <section class="toolbar" aria-label="Board filters">
         <div class="search-wrap">
           <input id="searchInput" class="search-input" type="search" placeholder="Search protocol, slug, category, chain..." value="${esc(state.search)}" aria-label="Search protocols">
@@ -304,6 +326,7 @@
                 ${sortHeader('change_7d', '7d Δ', true)}
                 ${sortHeader('mult', 'Sector Mult', true)}
                 ${sortHeader('implied', 'Implied FDV', true)}
+                <th class="num" title="Confidence band width (high / low)">Band</th>
                 <th class="num">Plan</th>
               </tr>
             </thead>
@@ -396,7 +419,102 @@
     return Math.max(1, Math.round(r.tvl_usd * mult * mom * mat));
   }
 
+  function renderScatterSvg() {
+    const reg = radar.regression;
+    const W = 560;
+    const H = 300;
+    const ML = 52;
+    const MR = 12;
+    const MT = 12;
+    const MB = 32;
+    const live = radar.live_benchmarks.filter((p) => p.tvl_usd > 0 && p.mcap_usd > 0)
+      .map((p) => ({ x: Math.log(p.tvl_usd), y: Math.log(p.mcap_usd), live: true }));
+    const pre = radar.rows.filter((r) => r.tvl_usd > 0)
+      .map((r) => ({ x: Math.log(r.tvl_usd), y: Math.log(r.implied_value_usd), live: false }));
+    const all = [...live, ...pre];
+    if (all.length === 0) return '';
+    let xMin = Math.min(...all.map((d) => d.x));
+    let xMax = Math.max(...all.map((d) => d.x));
+    let yMin = Math.min(...all.map((d) => d.y));
+    let yMax = Math.max(...all.map((d) => d.y));
+    const xPad = (xMax - xMin) * 0.05 || 1;
+    const yPad = (yMax - yMin) * 0.05 || 1;
+    xMin -= xPad; xMax += xPad; yMin -= yPad; yMax += yPad;
+    const sx = (x) => ML + ((x - xMin) / (xMax - xMin)) * (W - ML - MR);
+    const sy = (y) => H - MB - ((y - yMin) / (yMax - yMin)) * (H - MT - MB);
+    const lineX1 = xMin;
+    const lineX2 = xMax;
+    const lineY1 = reg.intercept + reg.slope * lineX1;
+    const lineY2 = reg.intercept + reg.slope * lineX2;
+    const ticks = [0.25, 0.55, 0.85].map((f) => {
+      const xv = xMin + f * (xMax - xMin);
+      const yv = yMin + f * (yMax - yMin);
+      return { x: sx(xv), y: sy(yv), xl: fmtUsd(Math.exp(xv)), yl: fmtUsd(Math.exp(yv)) };
+    });
+    const dots = all.map((d) => `<circle cx="${sx(d.x).toFixed(1)}" cy="${sy(d.y).toFixed(1)}" r="3" fill="${d.live ? '#22d3ee' : '#34d399'}" fill-opacity="0.7"/>`).join('');
+    const tickSvg = ticks.map((t) => `
+      <line x1="${t.x.toFixed(1)}" y1="${MT}" x2="${t.x.toFixed(1)}" y2="${H - MB}" stroke="#1e293b"/>
+      <line x1="${ML}" y1="${t.y.toFixed(1)}" x2="${W - MR}" y2="${t.y.toFixed(1)}" stroke="#1e293b"/>
+      <text x="${t.x.toFixed(1)}" y="${H - MB + 16}" fill="#94a3b8" font-size="9" text-anchor="middle">${t.xl}</text>
+      <text x="${ML - 6}" y="${(t.y + 3).toFixed(1)}" fill="#94a3b8" font-size="9" text-anchor="end">${t.yl}</text>`).join('');
+    return `
+      <svg viewBox="0 0 ${W} ${H}" class="scatter-svg" role="img" aria-label="Log TVL versus log FDV scatter with regression line">
+        ${tickSvg}
+        <line x1="${sx(lineX1).toFixed(1)}" y1="${sy(lineY1).toFixed(1)}" x2="${sx(lineX2).toFixed(1)}" y2="${sy(lineY2).toFixed(1)}" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="5 3"/>
+        ${dots}
+        <text x="${ML}" y="${H - 4}" fill="#94a3b8" font-size="9">log TVL →</text>
+        <text x="${W - MR}" y="${H - 4}" fill="#94a3b8" font-size="9" text-anchor="end">cyan: live launches · green: pre-token predictions</text>
+      </svg>
+    `;
+  }
+
   function renderModelTab() {
+    const reg = radar.regression;
+    const c = radar.config;
+    const offsetRows = reg.category_offsets
+      .filter((o) => o.sample_size > 0)
+      .map((o) => `
+        <tr>
+          <td>${esc(o.category)}</td>
+          <td class="num mono-val">${o.sample_size}</td>
+          <td class="num mono-val">${o.offset >= 0 ? '+' : ''}${o.offset.toFixed(3)}</td>
+          <td class="num mono-val">${Math.exp(o.offset).toFixed(2)}×</td>
+        </tr>
+      `).join('');
+
+    const labHtml = `
+      <div class="panel-grid">
+        <section class="panel-card">
+          <h2>Model B — Log-Log Regression Fit (live cohort, n=${reg.sample_size})</h2>
+          <p class="lead">log(FDV) = intercept + slope × log(TVL) + shrunk category offset. Fit at runtime on the snapshot's own token-bearing protocols; nothing is hardcoded.</p>
+          <div class="table-scroll">
+            <table class="radar-table">
+              <tbody>
+                <tr><td>Intercept (a)</td><td class="num mono-val">${reg.intercept.toFixed(4)}</td></tr>
+                <tr><td>Slope (b)</td><td class="num mono-val">${reg.slope.toFixed(4)}</td></tr>
+                <tr><td>R² (base fit)</td><td class="num mono-val">${reg.r2.toFixed(4)}</td></tr>
+                <tr><td>Blend weights (A / B)</td><td class="num mono-val">${c.blend_weight_a} / ${c.blend_weight_b} (geometric)</td></tr>
+                <tr><td>Band multipliers (residual p10 / p90)</td><td class="num mono-val">×${reg.band_low_mult.toFixed(3)} / ×${reg.band_high_mult.toFixed(3)}</td></tr>
+                <tr><td>Offset shrinkage prior (k)</td><td class="num mono-val">${c.regression_prior_weight}, clamped ±${c.regression_offset_clamp} log units</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h2 style="margin-top:18px">Category Intercept Offsets (Model B)</h2>
+          <div class="table-scroll">
+            <table class="radar-table">
+              <thead><tr><th>Category</th><th class="num">Comps</th><th class="num">Offset (log)</th><th class="num">Factor</th></tr></thead>
+              <tbody>${offsetRows}</tbody>
+            </table>
+          </div>
+        </section>
+        <section class="panel-card">
+          <h2>TVL → FDV Scatter (log-log)</h2>
+          <p class="lead">Each live launch (cyan) anchors the regression (dashed). Pre-token predictions (green) are the blended Model A+B values before chain, momentum and maturity factors.</p>
+          ${renderScatterSvg()}
+        </section>
+      </div>
+    `;
+
     const preview = radar.rows
       .slice(0, 12)
       .map((r) => ({ row: r, simVal: simulateValue(r) }))
@@ -418,9 +536,10 @@
 
     return `
       ${renderModelSummaryStrip()}
+      ${labHtml}
       <div class="panel-grid">
         <section class="panel-card">
-          <h2>Interactive Sensitivity Sandbox</h2>
+          <h2>Interactive Sensitivity Sandbox (Model A leg)</h2>
           <p class="lead">Adjust prior shrinkage, 7d momentum weight, and maturity spread to inspect how rankings respond without touching board.json.</p>
           <div class="slider-row">
             <div class="slider-head"><span>Empirical-Bayes Prior Weight (k)</span><strong class="mono-val">${state.simPrior}</strong></div>
@@ -449,6 +568,51 @@
           </div>
         </section>
       </div>
+    `;
+  }
+
+  function renderCompareTab() {
+    const chosen = state.compareSlugs.map((s) => rowBySlug.get(s)).filter(Boolean);
+    if (chosen.length === 0) {
+      return `
+        <section class="panel-card">
+          <h2>Compare Protocols</h2>
+          <p class="lead">Pick up to 3 protocols on the Launch Board with the "Cmp +" button on each row, then return here for a side-by-side breakdown of both valuation models, every factor, the confidence band, and the opening farm step.</p>
+        </section>
+      `;
+    }
+    const metric = (label, fn) => `
+      <tr><td>${label}</td>${chosen.map((r) => `<td class="num mono-val">${fn(r)}</td>`).join('')}</tr>
+    `;
+    return `
+      <section class="panel-card">
+        <h2>Side-by-Side Comparison</h2>
+        <p class="lead">All figures come from the same blended model run; ordering on the board uses the point estimate, the band shows how wide the regression residuals run for launches of this size.</p>
+        <div class="table-scroll">
+          <table class="radar-table cmp-table">
+            <thead>
+              <tr><th>Metric</th>${chosen.map((r) => `<th class="num">${esc(r.name)} <span class="proto-slug">(#${r.rank})</span></th>`).join('')}</tr>
+            </thead>
+            <tbody>
+              ${metric('Cohort', (r) => (r.on_watchlist ? 'Watchlist' : 'Early'))}
+              ${metric('Category', (r) => esc(r.category))}
+              ${metric('Chains', (r) => esc(r.chains.join(', ') || '—'))}
+              ${metric('TVL', (r) => fmtFullUsd(r.tvl_usd))}
+              ${metric('7d TVL Change', (r) => fmtPct(r.change_7d))}
+              ${metric('Model A (sector multiple)', (r) => fmtUsd(r.model_a_value_usd))}
+              ${metric('Model B (regression)', (r) => fmtUsd(r.model_b_value_usd))}
+              ${metric('Sector Multiple', (r) => fmtMult(r.category_multiple))}
+              ${metric('Chain Factor', (r) => fmtMult(r.chain_factor))}
+              ${metric('Momentum Factor', (r) => fmtMult(r.momentum_factor))}
+              ${metric('Maturity Factor', (r) => fmtMult(r.maturity_factor))}
+              ${metric('Implied FDV', (r) => fmtFullUsd(r.implied_value_usd))}
+              ${metric('Confidence Band', (r) => `${fmtUsd(r.implied_low_usd)} – ${fmtUsd(r.implied_high_usd)}`)}
+              ${metric('Band Width', (r) => (r.implied_low_usd > 0 ? (r.implied_high_usd / r.implied_low_usd).toFixed(1) + '×' : '—'))}
+              ${metric('First Farm Step', (r) => esc(r.farm_details[0] ? r.farm_details[0].action : '—'))}
+            </tbody>
+          </table>
+        </div>
+      </section>
     `;
   }
 
@@ -513,7 +677,7 @@
           </div>
 
           <section class="breakdown-card">
-            <h3>Implied-Value Model Breakdown</h3>
+            <h3>Implied-Value Model Breakdown (blend ${esc(radar.config.version)})</h3>
             <div class="eq-grid">
               <div class="eq-step">
                 <div class="ek">Base TVL</div>
@@ -521,9 +685,19 @@
                 <div class="es">Snapshot TVL</div>
               </div>
               <div class="eq-step">
-                <div class="ek">Sector Mult</div>
-                <div class="ev">${fmtMult(r.category_multiple)}</div>
-                <div class="es">${r.category_sample_size} live comps</div>
+                <div class="ek">Model A</div>
+                <div class="ev">${fmtUsd(r.model_a_value_usd)}</div>
+                <div class="es">Sector mult ${fmtMult(r.category_multiple)} (${r.category_sample_size} comps)</div>
+              </div>
+              <div class="eq-step">
+                <div class="ek">Model B</div>
+                <div class="ev">${fmtUsd(r.model_b_value_usd)}</div>
+                <div class="es">Log-log regression + category offset</div>
+              </div>
+              <div class="eq-step">
+                <div class="ek">Chain Factor</div>
+                <div class="ev">${fmtMult(r.chain_factor)}</div>
+                <div class="es">${r.chains.length} chain${r.chains.length === 1 ? '' : 's'} live</div>
               </div>
               <div class="eq-step">
                 <div class="ek">7d Momentum</div>
@@ -536,6 +710,7 @@
                 <div class="es">From listed_at</div>
               </div>
             </div>
+            <p class="lead" style="margin-top:10px">Confidence band (Model B residual percentiles): <strong class="mono-val">${fmtFullUsd(r.implied_low_usd)} – ${fmtFullUsd(r.implied_high_usd)}</strong></p>
           </section>
 
           <section class="steps-section">
@@ -555,6 +730,7 @@
     let body = renderHeader() + renderKpis();
     if (state.tab === 'board') body += renderBoardTab();
     else if (state.tab === 'live') body += renderLiveTab();
+    else if (state.tab === 'compare') body += renderCompareTab();
     else body += renderModelTab();
     body += renderDrawer();
 
@@ -646,6 +822,32 @@
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         state.selectedSlug = btn.getAttribute('data-open');
+        render();
+      });
+    }
+
+    for (const btn of root.querySelectorAll('[data-cmp]')) {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const slug = btn.getAttribute('data-cmp');
+        const idx = state.compareSlugs.indexOf(slug);
+        if (idx >= 0) state.compareSlugs.splice(idx, 1);
+        else if (state.compareSlugs.length < 3) state.compareSlugs.push(slug);
+        render();
+      });
+    }
+    for (const btn of root.querySelectorAll('[data-uncmp]')) {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const slug = btn.getAttribute('data-uncmp');
+        state.compareSlugs = state.compareSlugs.filter((s) => s !== slug);
+        render();
+      });
+    }
+    const cmpClearBtn = document.getElementById('cmpClearBtn');
+    if (cmpClearBtn) {
+      cmpClearBtn.addEventListener('click', () => {
+        state.compareSlugs = [];
         render();
       });
     }
