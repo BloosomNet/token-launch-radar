@@ -496,6 +496,9 @@
                 <tr><td>Blend weights (A / B)</td><td class="num mono-val">${c.blend_weight_a} / ${c.blend_weight_b} (geometric)</td></tr>
                 <tr><td>Band multipliers (residual p10 / p90)</td><td class="num mono-val">×${reg.band_low_mult.toFixed(3)} / ×${reg.band_high_mult.toFixed(3)}</td></tr>
                 <tr><td>Offset shrinkage prior (k)</td><td class="num mono-val">${c.regression_prior_weight}, clamped ±${c.regression_offset_clamp} log units</td></tr>
+                <tr><td>Holdout MAE log error — Model A</td><td class="num mono-val">${radar.validation.mae_model_a.toFixed(3)}</td></tr>
+                <tr><td>Holdout MAE log error — Model B</td><td class="num mono-val">${radar.validation.mae_model_b.toFixed(3)}</td></tr>
+                <tr><td>Holdout MAE log error — shipped blend</td><td class="num mono-val">${radar.validation.mae_blend.toFixed(3)} (${radar.validation.folds}-fold, n=${radar.validation.cohort_size})</td></tr>
               </tbody>
             </table>
           </div>
