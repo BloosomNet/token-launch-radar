@@ -120,6 +120,23 @@ function verifyWrittenBoard(boardPath: string, snapshot: ReturnType<typeof parse
     }
     check('implied_value_monotonic', monoOk, monoDetail);
 
+    let bandOk = true;
+    let bandDetail = 'band_low <= implied <= band_high on every row';
+    for (const r of rows as Array<Record<string, unknown>>) {
+      const lo = r?.implied_low_usd;
+      const mid = r?.implied_value_usd;
+      const hi = r?.implied_high_usd;
+      if (
+        typeof lo !== 'number' || typeof mid !== 'number' || typeof hi !== 'number' ||
+        !Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || lo < 1 || lo > mid || hi < mid
+      ) {
+        bandOk = false;
+        bandDetail = `band does not bracket implied_value_usd on ${String(r?.slug)}`;
+        break;
+      }
+    }
+    check('confidence_band_brackets', bandOk, bandDetail);
+
     let stepsOk = true;
     let stepsDetail = 'all rows have 3..12 steps of 20..600 trimmed chars';
     for (const r of rows as Array<Record<string, unknown>>) {
