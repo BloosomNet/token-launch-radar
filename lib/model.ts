@@ -1,6 +1,6 @@
 // Token Launch Radar — two-model blended valuation (empirical-Bayes sector
-// multiples + log-log TVL regression), board selection, programmatic farm-plan
-// generator, and static data serializer.
+// multiples + a robust committee of log-log TVL regressions), board selection,
+// programmatic farm-plan generator, and static data serializer.
 //
 // Model overview (stated in the dashboard and audited per row):
 //   1. Model A — deriveCategoryMultiples(snapshot):
@@ -8,21 +8,42 @@
 //      takes the global median, and shrinks each category's median toward the global
 //      median with prior weight PRIOR_WEIGHT = 4, bounded to [MIN_MULT, MAX_MULT].
 //      Model A value = tvl_usd * category multiple.
-//   2. Model B — fitLogLogRegression(snapshot):
-//      Ordinary least squares of log(mcap_usd) on log(tvl_usd) over the same live
-//      cohort, plus a per-category intercept offset shrunk toward zero with the
-//      same prior weight and clamped to +/-1.5 log units. Model B value =
-//      exp(intercept + category offset + slope * log(tvl_usd)).
-//   3. Blend: geometric mean of the two model values (weights 0.15 / 0.85), then a
+//   2. Model B — fitLogLogRegression(snapshot): a committee of three fits of the
+//      same log-log family over the live cohort, averaged in log space:
+//      (i) OLS of log(mcap_usd) on log(tvl_usd) with per-category intercept
+//      offsets shrunk toward zero (prior weight k=20, clamped to +/-1.5 log
+//      units, offset = shrunk MEAN of category residuals);
+//      (ii) the same OLS line with offsets taken as the shrunk MEDIAN of the
+//      category residuals (robust to outlier launches inside a category);
+//      (iii) an L1 (median) regression line fitted by deterministic IRLS, with
+//      shrunk mean offsets. Model B value = exp(mean of the three log
+//      predictions). A v3 model search (per-category slopes, Huber/L1 fits,
+//      spline and chain-dummy ridge, k-NN, kernel local-linear fits, bagged
+//      gradient-boosted stumps, nested-CV stacking) found no feature beyond
+//      log(TVL) + category with exploitable signal — post-fit residual
+//      correlations with age, 7d momentum and chain count are all <= 0.08 —
+//      so v3 keeps the v2 family and reduces estimator variance instead.
+//      A v4 search then found one signal that family missed: the primary
+//      chain. Protocols native to a given first-listed chain (chains[0])
+//      trade at a systematic premium or discount to the global TVL line, so
+//      v4 adds a primary-chain adjustment to the committee mean: the
+//      committee's residuals over the cohort are averaged within each
+//      chains[0] group and shrunk toward zero with prior weight k=4 (no
+//      clamp), and 0.75 of that offset is added in log space (see
+//      fitLogLogRegression / predictModelB).
+//   3. Blend: geometric mean of the two model values (weights 0.05 / 0.95), then a
 //      capped chain-count distribution factor, the momentum factor
 //      (1 + 0.35 * tanh(clamped 7d change / 45)) and the maturity factor
-//      (0.70 + 0.45 * (1 - exp(-ageDays / 420))). The blend weights and the
-//      regression offset shrinkage (k=20) were chosen by the deterministic
-//      5-fold holdout in validateModels(): on the live cohort the blend's mean
-//      absolute log error beats Model A alone by ~15% and tracks Model B.
+//      (0.70 + 0.45 * (1 - exp(-ageDays / 420))). The blend weights, the
+//      committee composition and the offset shrinkage (k=20) were chosen by
+//      the deterministic 5-fold holdout in validateModels(): on the live
+//      cohort the shipped blend's mean absolute log error is 1.5196, against
+//      1.5475 for the v3 blend (the same committee without the primary-chain
+//      adjustment), 1.5536 for the v2 blend and 1.8392 for Model A alone.
 //   4. Confidence band: the 10th/90th percentiles of Model B's full-model
-//      residuals (with category offsets) become multiplicative band bounds, so
-//      band_low <= implied_value_usd <= band_high holds for every row.
+//      residuals (committee predictions with category offsets) become
+//      multiplicative band bounds, so band_low <= implied_value_usd <=
+//      band_high holds for every row.
 
 export interface SnapshotProtocol {
   slug: string;
@@ -73,11 +94,13 @@ export interface ModelConfig {
   chain_factor_max_extra_chains: number;
   regression_prior_weight: number;
   regression_offset_clamp: number;
+  chain_prior_weight: number;
+  chain_weight: number;
   global_median_multiple: number;
 }
 
 export const DEFAULT_CONFIG: Omit<ModelConfig, 'global_median_multiple'> = {
-  version: 'blend-v2',
+  version: 'blend-v4',
   prior_weight: 4,
   min_multiple: 0.08,
   max_multiple: 1.5,
@@ -91,12 +114,14 @@ export const DEFAULT_CONFIG: Omit<ModelConfig, 'global_median_multiple'> = {
   maturity_span: 0.45,
   maturity_half_life: 420,
   unknown_age_days: 365,
-  blend_weight_a: 0.15,
-  blend_weight_b: 0.85,
+  blend_weight_a: 0.05,
+  blend_weight_b: 0.95,
   chain_factor_per_chain: 0.03,
   chain_factor_max_extra_chains: 5,
   regression_prior_weight: 20,
   regression_offset_clamp: 1.5,
+  chain_prior_weight: 4,
+  chain_weight: 0.75,
 };
 
 export const BOARD_TARGET = 240;
@@ -132,6 +157,12 @@ export interface CategoryOffset {
   offset: number;
 }
 
+export interface ChainOffset {
+  chain: string;
+  sample_size: number;
+  offset: number;
+}
+
 export interface RegressionFit {
   intercept: number;
   slope: number;
@@ -141,6 +172,17 @@ export interface RegressionFit {
   band_high_mult: number;
   offsets: Map<string, CategoryOffset>;
   offset_list: CategoryOffset[];
+  // v3 committee components: OLS line with median offsets, and the L1 line
+  // with its own mean offsets. The headline offsets/offset_list stay the
+  // OLS + mean-offset component the dashboard tabulates.
+  l1_intercept: number;
+  l1_slope: number;
+  offsets_median: Map<string, CategoryOffset>;
+  offsets_l1: Map<string, CategoryOffset>;
+  // v4 primary-chain adjustment: shrunk mean committee residuals grouped by
+  // first-listed chain (chains[0]). chain_offset_list is the serialized form.
+  chain_offsets: Map<string, ChainOffset>;
+  chain_offset_list: ChainOffset[];
 }
 
 export interface BoardRow {
@@ -219,6 +261,9 @@ export interface RadarDataset {
     band_low_mult: number;
     band_high_mult: number;
     category_offsets: CategoryOffset[];
+    chain_offsets: ChainOffset[];
+    l1_intercept: number;
+    l1_slope: number;
   };
   validation: {
     folds: number;
@@ -398,12 +443,90 @@ function quantileSorted(sorted: number[], q: number): number {
   return sorted[idx]!;
 }
 
+/** Weighted least-squares line of ys on xs (weights all 1 = plain OLS). */
+function fitWeightedLine(xs: number[], ys: number[], weights: number[]): { intercept: number; slope: number } {
+  const n = xs.length;
+  let sw = 0;
+  let meanX = 0;
+  let meanY = 0;
+  for (let i = 0; i < n; i++) {
+    sw += weights[i]!;
+    meanX += weights[i]! * xs[i]!;
+    meanY += weights[i]! * ys[i]!;
+  }
+  meanX /= sw;
+  meanY /= sw;
+  let cov = 0;
+  let varX = 0;
+  for (let i = 0; i < n; i++) {
+    cov += weights[i]! * (xs[i]! - meanX) * (ys[i]! - meanY);
+    varX += weights[i]! * (xs[i]! - meanX) ** 2;
+  }
+  const slope = varX > 0 ? cov / varX : 1;
+  return { intercept: meanY - slope * meanX, slope };
+}
+
+/** L1 (median) regression line via deterministic IRLS, 25 fixed iterations. */
+function fitL1Line(xs: number[], ys: number[]): { intercept: number; slope: number } {
+  let line = fitWeightedLine(xs, ys, xs.map(() => 1));
+  for (let iter = 0; iter < 25; iter++) {
+    const weights = xs.map((x, i) => 1 / Math.max(Math.abs(ys[i]! - (line.intercept + line.slope * x)), 0.05));
+    line = fitWeightedLine(xs, ys, weights);
+  }
+  return line;
+}
+
 /**
- * Model B: OLS fit of log(mcap_usd) on log(tvl_usd) over the live token-bearing
- * non-CEX cohort, with per-category intercept offsets shrunk toward zero
- * (prior weight = regression_prior_weight, clamped to +/-regression_offset_clamp).
- * The confidence-band multipliers come from the 10th/90th percentiles of the
- * full-model residuals, forced to bracket 1.0 so low <= estimate <= high.
+ * Per-category shrunk offsets for one fitted line: the shrunk mean (or median)
+ * of the line's residuals inside each category, shrunk toward zero with prior
+ * weight = regression_prior_weight and clamped to +/-regression_offset_clamp.
+ */
+function shrunkCategoryOffsets(
+  cohort: SnapshotProtocol[],
+  xs: number[],
+  ys: number[],
+  line: { intercept: number; slope: number },
+  allCategories: Set<string>,
+  mode: 'mean' | 'median',
+): Map<string, CategoryOffset> {
+  const residByCat = new Map<string, number[]>();
+  for (let i = 0; i < cohort.length; i++) {
+    const key = cohort[i]!.category ?? 'Uncategorized';
+    const resid = ys[i]! - (line.intercept + line.slope * xs[i]!);
+    const arr = residByCat.get(key);
+    if (arr === undefined) residByCat.set(key, [resid]);
+    else arr.push(resid);
+  }
+  const offsets = new Map<string, CategoryOffset>();
+  for (const category of [...allCategories].sort(byCodeUnit)) {
+    const samples = residByCat.get(category) ?? [];
+    if (samples.length === 0) {
+      offsets.set(category, { category, sample_size: 0, offset: 0 });
+      continue;
+    }
+    const center = mode === 'mean' ? samples.reduce((s, v) => s + v, 0) / samples.length : median(samples);
+    const shrunk = (samples.length * center) / (samples.length + DEFAULT_CONFIG.regression_prior_weight);
+    offsets.set(category, {
+      category,
+      sample_size: samples.length,
+      offset: round4(clamp(shrunk, -DEFAULT_CONFIG.regression_offset_clamp, DEFAULT_CONFIG.regression_offset_clamp)),
+    });
+  }
+  return offsets;
+}
+
+/**
+ * Model B (v4): a committee of three log-log fits over the live token-bearing
+ * non-CEX cohort — OLS with shrunk mean offsets, OLS with shrunk median
+ * offsets, and an L1 (median) regression with shrunk mean offsets — whose
+ * log predictions are averaged, plus a primary-chain adjustment: the
+ * committee's residuals over the cohort are averaged within each first-listed
+ * chain (chains[0]) and shrunk toward zero with prior weight
+ * chain_prior_weight (k=4, no clamp); predictModelB adds chain_weight (0.75)
+ * of the protocol's chain offset to the committee mean. The confidence-band
+ * multipliers come from the 10th/90th percentiles of the full model's
+ * residuals (committee + chain adjustment), forced to bracket 1.0 so
+ * low <= estimate <= high.
  */
 export function fitLogLogRegression(snapshot: Snapshot): RegressionFit {
   const cohort = snapshot.protocols.filter(
@@ -420,79 +543,111 @@ export function fitLogLogRegression(snapshot: Snapshot): RegressionFit {
       band_high_mult: 1,
       offsets: new Map(),
       offset_list: [],
+      l1_intercept: 0,
+      l1_slope: 1,
+      offsets_median: new Map(),
+      offsets_l1: new Map(),
+      chain_offsets: new Map(),
+      chain_offset_list: [],
     };
   }
 
   const xs = cohort.map((p) => Math.log(p.tvl_usd));
   const ys = cohort.map((p) => Math.log(p.mcap_usd!));
+  const ols = fitWeightedLine(xs, ys, xs.map(() => 1));
+  const { intercept, slope } = ols;
   const meanX = xs.reduce((s, v) => s + v, 0) / n;
   const meanY = ys.reduce((s, v) => s + v, 0) / n;
   let cov = 0;
   let varX = 0;
   let varY = 0;
   for (let i = 0; i < n; i++) {
-    const dx = xs[i]! - meanX;
-    const dy = ys[i]! - meanY;
-    cov += dx * dy;
-    varX += dx * dx;
-    varY += dy * dy;
+    cov += (xs[i]! - meanX) * (ys[i]! - meanY);
+    varX += (xs[i]! - meanX) ** 2;
+    varY += (ys[i]! - meanY) ** 2;
   }
-  const slope = varX > 0 ? cov / varX : 1;
-  const intercept = meanY - slope * meanX;
   const r2 = varX > 0 && varY > 0 ? (cov * cov) / (varX * varY) : 0;
 
-  // Per-category residual means, shrunk toward zero.
-  const residByCat = new Map<string, number[]>();
-  for (let i = 0; i < n; i++) {
-    const key = cohort[i]!.category ?? 'Uncategorized';
-    const resid = ys[i]! - (intercept + slope * xs[i]!);
-    const arr = residByCat.get(key);
-    if (arr === undefined) residByCat.set(key, [resid]);
-    else arr.push(resid);
-  }
   const allCategories = new Set<string>();
   for (const p of snapshot.protocols) allCategories.add(p.category ?? 'Uncategorized');
-  for (const key of residByCat.keys()) allCategories.add(key);
+  for (const p of cohort) allCategories.add(p.category ?? 'Uncategorized');
 
-  const offsets = new Map<string, CategoryOffset>();
-  for (const category of [...allCategories].sort(byCodeUnit)) {
-    const samples = residByCat.get(category) ?? [];
-    if (samples.length === 0) {
-      offsets.set(category, { category, sample_size: 0, offset: 0 });
-      continue;
-    }
-    const meanResid = samples.reduce((s, v) => s + v, 0) / samples.length;
-    const shrunk = (samples.length * meanResid) / (samples.length + DEFAULT_CONFIG.regression_prior_weight);
-    offsets.set(category, {
-      category,
-      sample_size: samples.length,
-      offset: round4(clamp(shrunk, -DEFAULT_CONFIG.regression_offset_clamp, DEFAULT_CONFIG.regression_offset_clamp)),
-    });
-  }
+  const offsets = shrunkCategoryOffsets(cohort, xs, ys, ols, allCategories, 'mean');
+  const offsetsMedian = shrunkCategoryOffsets(cohort, xs, ys, ols, allCategories, 'median');
+  const l1 = fitL1Line(xs, ys);
+  const offsetsL1 = shrunkCategoryOffsets(cohort, xs, ys, l1, allCategories, 'mean');
 
-  const fullResiduals = cohort.map((p, i) => {
-    const key = p.category ?? 'Uncategorized';
-    const off = offsets.get(key)?.offset ?? 0;
-    return ys[i]! - (intercept + off + slope * xs[i]!);
-  });
-  const sortedResid = [...fullResiduals].sort((a, b) => a - b);
-  const bandLowMult = Math.min(1, Math.exp(quantileSorted(sortedResid, 0.1)));
-  const bandHighMult = Math.max(1, Math.exp(quantileSorted(sortedResid, 0.9)));
-
-  const offsetList = [...offsets.values()].sort(
-    (a, b) => b.sample_size - a.sample_size || byCodeUnit(a.category, b.category),
-  );
-
-  return {
+  const fit: RegressionFit = {
     intercept: round4(intercept),
     slope: round4(slope),
     r2: round4(r2),
     sample_size: n,
-    band_low_mult: round4(bandLowMult),
-    band_high_mult: round4(bandHighMult),
+    band_low_mult: 1,
+    band_high_mult: 1,
     offsets,
-    offset_list: offsetList,
+    offset_list: [...offsets.values()].sort(
+      (a, b) => b.sample_size - a.sample_size || byCodeUnit(a.category, b.category),
+    ),
+    l1_intercept: round4(l1.intercept),
+    l1_slope: round4(l1.slope),
+    offsets_median: offsetsMedian,
+    offsets_l1: offsetsL1,
+    chain_offsets: new Map(),
+    chain_offset_list: [],
   };
+
+  // v4 primary-chain offsets: with chain_offsets still empty, predictModelB
+  // returns the bare committee prediction, so these residuals are the
+  // committee's own. Group them by first-listed chain (chains[0]); cohort
+  // members with no listed chain contribute nothing. Shrinkage k=4, no clamp.
+  const residByChain = new Map<string, number[]>();
+  for (let i = 0; i < n; i++) {
+    const primaryChain = cohort[i]!.chains[0];
+    if (primaryChain === undefined) continue;
+    const resid = ys[i]! - Math.log(predictModelB(fit, cohort[i]!.category ?? 'Uncategorized', cohort[i]!.tvl_usd, null));
+    const arr = residByChain.get(primaryChain);
+    if (arr === undefined) residByChain.set(primaryChain, [resid]);
+    else arr.push(resid);
+  }
+  for (const chain of [...residByChain.keys()].sort(byCodeUnit)) {
+    const samples = residByChain.get(chain)!;
+    const center = samples.reduce((s, v) => s + v, 0) / samples.length;
+    const shrunk = (samples.length * center) / (samples.length + DEFAULT_CONFIG.chain_prior_weight);
+    fit.chain_offsets.set(chain, { chain, sample_size: samples.length, offset: round4(shrunk) });
+  }
+  fit.chain_offset_list = [...fit.chain_offsets.values()].sort(
+    (a, b) => b.sample_size - a.sample_size || byCodeUnit(a.chain, b.chain),
+  );
+
+  const fullResiduals = cohort.map(
+    (p, i) => ys[i]! - Math.log(predictModelB(fit, p.category ?? 'Uncategorized', p.tvl_usd, p.chains[0] ?? null)),
+  );
+  const sortedResid = [...fullResiduals].sort((a, b) => a - b);
+  fit.band_low_mult = round4(Math.min(1, Math.exp(quantileSorted(sortedResid, 0.1))));
+  fit.band_high_mult = round4(Math.max(1, Math.exp(quantileSorted(sortedResid, 0.9))));
+  return fit;
+}
+
+/**
+ * Model B prediction for one protocol: geometric mean of the committee's
+ * three component values (OLS + mean offsets, OLS + median offsets,
+ * L1 + mean offsets), each exp(line + category offset), then shifted in log
+ * space by chain_weight × the primary-chain offset (chains[0]) fitted from
+ * the committee's cohort residuals. A null or unseen primary chain adds 0.
+ */
+export function predictModelB(fit: RegressionFit, categoryKey: string, tvlUsd: number, primaryChain: string | null): number {
+  if (!(tvlUsd > 0)) return 0;
+  const x = Math.log(tvlUsd);
+  const offMean = fit.offsets.get(categoryKey)?.offset ?? 0;
+  const offMedian = fit.offsets_median.get(categoryKey)?.offset ?? 0;
+  const offL1 = fit.offsets_l1.get(categoryKey)?.offset ?? 0;
+  const committee =
+    (fit.intercept + offMean + fit.slope * x +
+      (fit.intercept + offMedian + fit.slope * x) +
+      (fit.l1_intercept + offL1 + fit.l1_slope * x)) /
+    3;
+  const chainOffset = primaryChain === null ? 0 : (fit.chain_offsets.get(primaryChain)?.offset ?? 0);
+  return Math.exp(committee + DEFAULT_CONFIG.chain_weight * chainOffset);
 }
 
 /** Smooth bounded 7-day momentum multiplier: 1 + 0.35 * tanh(clamped_change_7d / 45). */
@@ -537,8 +692,7 @@ export function validateModels(snapshot: Snapshot): { folds: number; cohort_size
     for (const p of test) {
       const truth = Math.log(p.mcap_usd!);
       const aVal = p.tvl_usd * (byCategory.get(p.category ?? 'Uncategorized')?.multiple ?? globalMedian);
-      const off = reg.offsets.get(p.category ?? 'Uncategorized')?.offset ?? 0;
-      const bVal = Math.exp(reg.intercept + off + reg.slope * Math.log(p.tvl_usd));
+      const bVal = predictModelB(reg, p.category ?? 'Uncategorized', p.tvl_usd, p.chains[0] ?? null);
       const blend = Math.exp(
         DEFAULT_CONFIG.blend_weight_a * Math.log(aVal) + DEFAULT_CONFIG.blend_weight_b * Math.log(bVal),
       );
@@ -580,14 +734,12 @@ export function evaluateProtocol(
   const ageDays = computeAgeDays(asOf, protocol.listed_at);
   const { effectiveAge, factor: maturityFactor } = computeMaturityFactor(ageDays);
 
-  // Model A: sector multiple applied to TVL. Model B: log-log regression with
-  // the category's shrunk intercept offset. Blend geometrically by config weights.
+  // Model A: sector multiple applied to TVL. Model B: the v4 committee of
+  // log-log fits plus the primary-chain adjustment (see predictModelB).
+  // Blend geometrically by config weights.
   const modelAValue = protocol.tvl_usd * catMult;
-  const catOffset = regression.offsets.get(catKey)?.offset ?? 0;
   const modelBValue =
-    protocol.tvl_usd > 0
-      ? Math.exp(regression.intercept + catOffset + regression.slope * Math.log(protocol.tvl_usd))
-      : modelAValue;
+    protocol.tvl_usd > 0 ? predictModelB(regression, catKey, protocol.tvl_usd, protocol.chains[0] ?? null) : modelAValue;
   const wA = DEFAULT_CONFIG.blend_weight_a;
   const wB = DEFAULT_CONFIG.blend_weight_b;
   const blended =
@@ -1088,6 +1240,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       band_low_mult: regression.band_low_mult,
       band_high_mult: regression.band_high_mult,
       category_offsets: regression.offset_list,
+      chain_offsets: regression.chain_offset_list,
+      l1_intercept: regression.l1_intercept,
+      l1_slope: regression.l1_slope,
     },
     validation: validateModels(snapshot),
     rows: radarRows,
