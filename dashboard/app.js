@@ -206,8 +206,8 @@
             <span>Empirical-Bayes median Mcap/TVL of live peers per category shrunk toward ${fmtMult(c.global_median_multiple)} (k=${c.prior_weight}), clamped [${c.min_multiple}x, ${c.max_multiple}x], times TVL.</span>
           </div>
           <div class="factor-chip">
-            <strong>2. Model B — TVL Regression</strong>
-            <span>log(FDV) = ${reg.intercept.toFixed(2)} + ${reg.slope.toFixed(2)}·log(TVL) + category offset, fit on ${reg.sample_size} live launches (R² ${reg.r2.toFixed(2)}). Blend is the geometric mean, weights ${c.blend_weight_a}/${c.blend_weight_b}.</span>
+            <strong>2. Model B — Regression Committee</strong>
+            <span>Three log-log fits on ${reg.sample_size} live launches, averaged in log space: OLS (log(FDV) = ${reg.intercept.toFixed(2)} + ${reg.slope.toFixed(2)}·log(TVL), R² ${reg.r2.toFixed(2)}) with mean category offsets, OLS with median offsets, and an L1 median regression (${reg.l1_intercept.toFixed(2)} + ${reg.l1_slope.toFixed(2)}·log(TVL)). Blend is the geometric mean, weights ${c.blend_weight_a}/${c.blend_weight_b}.</span>
           </div>
           <div class="factor-chip">
             <strong>3. Chains, Momentum, Maturity</strong>
@@ -215,7 +215,7 @@
           </div>
           <div class="factor-chip">
             <strong>4. Confidence Band</strong>
-            <span>From Model B residual percentiles (×${reg.band_low_mult.toFixed(2)} / ×${reg.band_high_mult.toFixed(2)}). Only protocols with null gecko_id, symbol &amp; mcap_usd are ranked. Click a row for full math + steps.</span>
+            <span>From Model B committee residual percentiles (×${reg.band_low_mult.toFixed(2)} / ×${reg.band_high_mult.toFixed(2)}). Only protocols with null gecko_id, symbol &amp; mcap_usd are ranked. Click a row for full math + steps.</span>
           </div>
         </div>
       </section>
@@ -485,14 +485,15 @@
     const labHtml = `
       <div class="panel-grid">
         <section class="panel-card">
-          <h2>Model B — Log-Log Regression Fit (live cohort, n=${reg.sample_size})</h2>
-          <p class="lead">log(FDV) = intercept + slope × log(TVL) + shrunk category offset. Fit at runtime on the snapshot's own token-bearing protocols; nothing is hardcoded.</p>
+          <h2>Model B — Robust Committee of Log-Log Fits (live cohort, n=${reg.sample_size})</h2>
+          <p class="lead">Three fits of log(FDV) on log(TVL) + shrunk category offset — OLS with mean offsets, OLS with median offsets, and an L1 (median) regression — averaged in log space. A wider model search (per-category slopes, splines, k-NN, boosted stumps, stacking) found no exploitable signal beyond log(TVL) + category, so the committee cuts estimator variance instead. Fit at runtime on the snapshot's own token-bearing protocols; nothing is hardcoded. A primary-chain adjustment then shifts each prediction by 0.75 × the shrunk mean committee residual of past launches whose first-listed chain (chains[0]) matches the protocol's own, shrunk toward zero with prior weight k = 4, so a protocol inherits the systematic premium or discount of its native chain.</p>
           <div class="table-scroll">
             <table class="radar-table">
               <tbody>
-                <tr><td>Intercept (a)</td><td class="num mono-val">${reg.intercept.toFixed(4)}</td></tr>
-                <tr><td>Slope (b)</td><td class="num mono-val">${reg.slope.toFixed(4)}</td></tr>
-                <tr><td>R² (base fit)</td><td class="num mono-val">${reg.r2.toFixed(4)}</td></tr>
+                <tr><td>Intercept (a, OLS)</td><td class="num mono-val">${reg.intercept.toFixed(4)}</td></tr>
+                <tr><td>Slope (b, OLS)</td><td class="num mono-val">${reg.slope.toFixed(4)}</td></tr>
+                <tr><td>Intercept / slope (L1 fit)</td><td class="num mono-val">${reg.l1_intercept.toFixed(4)} / ${reg.l1_slope.toFixed(4)}</td></tr>
+                <tr><td>R² (base OLS fit)</td><td class="num mono-val">${reg.r2.toFixed(4)}</td></tr>
                 <tr><td>Blend weights (A / B)</td><td class="num mono-val">${c.blend_weight_a} / ${c.blend_weight_b} (geometric)</td></tr>
                 <tr><td>Band multipliers (residual p10 / p90)</td><td class="num mono-val">×${reg.band_low_mult.toFixed(3)} / ×${reg.band_high_mult.toFixed(3)}</td></tr>
                 <tr><td>Offset shrinkage prior (k)</td><td class="num mono-val">${c.regression_prior_weight}, clamped ±${c.regression_offset_clamp} log units</td></tr>
@@ -502,7 +503,7 @@
               </tbody>
             </table>
           </div>
-          <h2 style="margin-top:18px">Category Intercept Offsets (Model B)</h2>
+          <h2 style="margin-top:18px">Category Intercept Offsets (Model B, OLS component)</h2>
           <div class="table-scroll">
             <table class="radar-table">
               <thead><tr><th>Category</th><th class="num">Comps</th><th class="num">Offset (log)</th><th class="num">Factor</th></tr></thead>
