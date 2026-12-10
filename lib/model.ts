@@ -31,15 +31,29 @@
 //      chains[0] group and shrunk toward zero with prior weight k=4 (no
 //      clamp), and 0.75 of that offset is added in log space (see
 //      fitLogLogRegression / predictModelB).
+//      A v5 search then found the blend's residuals still carry a robust
+//      chain signal the v4 mean encoding only partly removes, so v5 refits
+//      the BLEND's residuals (Model A fitted per cohort member at fit
+//      time, the validateModels pattern) in nine sequential median
+//      passes: a first pass on chains[0] alone (shrunk upper median,
+//      prior weight k=8, no clamp, weight 0.5), then eight identical
+//      passes over EVERY chain in a protocol's chain list (shrunk upper
+//      median, k=8, weight 0.25; a protocol's pass adjustment is the mean
+//      of the per-chain offsets across its own chains), each pass
+//      recomputing residuals against the running blend. The accumulated
+//      adjustment is folded back into Model B (divided by the 0.95 blend
+//      weight) so predictModelB stays a pure function of the fit.
 //   3. Blend: geometric mean of the two model values (weights 0.05 / 0.95), then a
 //      capped chain-count distribution factor, the momentum factor
 //      (1 + 0.35 * tanh(clamped 7d change / 45)) and the maturity factor
 //      (0.70 + 0.45 * (1 - exp(-ageDays / 420))). The blend weights, the
 //      committee composition and the offset shrinkage (k=20) were chosen by
 //      the deterministic 5-fold holdout in validateModels(): on the live
-//      cohort the shipped blend's mean absolute log error is 1.5196, against
-//      1.5475 for the v3 blend (the same committee without the primary-chain
-//      adjustment), 1.5536 for the v2 blend and 1.8392 for Model A alone.
+//      cohort the shipped blend's mean absolute log error is 1.4811 (the v5
+//      research harness reads 1.4803 before the shipped round4 offset
+//      rounding), against 1.5196 for the v4 blend (the same committee plus
+//      the primary-chain adjustment only), 1.5475 for the v3 blend,
+//      1.5536 for the v2 blend and 1.8392 for Model A alone.
 //   4. Confidence band: the 10th/90th percentiles of Model B's full-model
 //      residuals (committee predictions with category offsets) become
 //      multiplicative band bounds, so band_low <= implied_value_usd <=
@@ -96,11 +110,16 @@ export interface ModelConfig {
   regression_offset_clamp: number;
   chain_prior_weight: number;
   chain_weight: number;
+  stage1_prior_weight: number;
+  stage1_weight: number;
+  iter_prior_weight: number;
+  iter_weight: number;
+  iter_passes: number;
   global_median_multiple: number;
 }
 
 export const DEFAULT_CONFIG: Omit<ModelConfig, 'global_median_multiple'> = {
-  version: 'blend-v4',
+  version: 'blend-v5',
   prior_weight: 4,
   min_multiple: 0.08,
   max_multiple: 1.5,
@@ -122,6 +141,11 @@ export const DEFAULT_CONFIG: Omit<ModelConfig, 'global_median_multiple'> = {
   regression_offset_clamp: 1.5,
   chain_prior_weight: 4,
   chain_weight: 0.75,
+  stage1_prior_weight: 8,
+  stage1_weight: 0.5,
+  iter_prior_weight: 8,
+  iter_weight: 0.25,
+  iter_passes: 8,
 };
 
 export const BOARD_TARGET = 240;
@@ -183,6 +207,14 @@ export interface RegressionFit {
   // first-listed chain (chains[0]). chain_offset_list is the serialized form.
   chain_offsets: Map<string, ChainOffset>;
   chain_offset_list: ChainOffset[];
+  // v5 iterated median chain correction: stage-1 offsets (shrunk median of
+  // blend residuals grouped by chains[0] only) plus the eight all-chain
+  // iteration maps, each fitted on the running blend's residuals.
+  // stage1_offset_list / iter_offset_lists are the serialized forms.
+  stage1_offsets: Map<string, ChainOffset>;
+  stage1_offset_list: ChainOffset[];
+  iter_offsets: Array<Map<string, ChainOffset>>;
+  iter_offset_lists: ChainOffset[][];
 }
 
 export interface BoardRow {
@@ -262,6 +294,8 @@ export interface RadarDataset {
     band_high_mult: number;
     category_offsets: CategoryOffset[];
     chain_offsets: ChainOffset[];
+    stage1_chain_offsets: ChainOffset[];
+    iter_chain_offsets: ChainOffset[][];
     l1_intercept: number;
     l1_slope: number;
   };
@@ -516,17 +550,68 @@ function shrunkCategoryOffsets(
 }
 
 /**
- * Model B (v4): a committee of three log-log fits over the live token-bearing
+ * Upper median used by the v5 chain encodings: values sorted ascending, the
+ * element at index floor(n / 2). Deliberately NOT the averaged two-middle
+ * median() used for category multiples — the v5 research protocol specifies
+ * this convention.
+ */
+function upperMedian(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)]!;
+}
+
+/**
+ * Shrunk median chain offsets for one v5 stage: the upper median of the
+ * residuals grouped under each chain key, shrunk toward zero with the given
+ * prior weight, NO clamp. Keys are inserted in byCodeUnit order so the map
+ * (and everything derived from it) is deterministic.
+ */
+function shrunkMedianChainOffsets(
+  residByChain: Map<string, number[]>,
+  priorWeight: number,
+): Map<string, ChainOffset> {
+  const offsets = new Map<string, ChainOffset>();
+  for (const chain of [...residByChain.keys()].sort(byCodeUnit)) {
+    const samples = residByChain.get(chain)!;
+    const center = upperMedian(samples);
+    const shrunk = (samples.length * center) / (samples.length + priorWeight);
+    offsets.set(chain, { chain, sample_size: samples.length, offset: round4(shrunk) });
+  }
+  return offsets;
+}
+
+/** Serialized form of a chain-offset map: sample size descending, chain byCodeUnit. */
+function chainOffsetList(offsets: Map<string, ChainOffset>): ChainOffset[] {
+  return [...offsets.values()].sort(
+    (a, b) => b.sample_size - a.sample_size || byCodeUnit(a.chain, b.chain),
+  );
+}
+
+/**
+ * Model B (v5): a committee of three log-log fits over the live token-bearing
  * non-CEX cohort — OLS with shrunk mean offsets, OLS with shrunk median
  * offsets, and an L1 (median) regression with shrunk mean offsets — whose
  * log predictions are averaged, plus a primary-chain adjustment: the
  * committee's residuals over the cohort are averaged within each first-listed
  * chain (chains[0]) and shrunk toward zero with prior weight
  * chain_prior_weight (k=4, no clamp); predictModelB adds chain_weight (0.75)
- * of the protocol's chain offset to the committee mean. The confidence-band
- * multipliers come from the 10th/90th percentiles of the full model's
- * residuals (committee + chain adjustment), forced to bracket 1.0 so
- * low <= estimate <= high.
+ * of the protocol's chain offset to the committee mean. On top of that base,
+ * v5 fits an iterated median chain correction in nine sequential stages on
+ * the running BLEND's residuals (0.05 * log A + 0.95 * log B, with Model A
+ * fitted on the cohort alone, the validateModels pattern): stage 1 takes
+ * the shrunk upper-median residual per chains[0] key (prior weight k=8, no
+ * clamp) at weight 0.5; stages 2–9 are eight identical passes keyed by EVERY
+ * chain in a member's chain list (each member contributes its residual once
+ * to each of its chains), shrunk upper median with k=8 at weight 0.25, the
+ * pass adjustment for a protocol being the mean of the per-chain offsets
+ * across its own chains. Residuals are recomputed against the running blend
+ * before every stage, each stage's offsets are stored on the fit before the
+ * next stage is fitted, and predictModelB folds the accumulated blend-space
+ * adjustment back into Model B (divided by blend_weight_b), so the
+ * predictor stays a pure function of the fit. The confidence-band
+ * multipliers come from the 10th/90th percentiles of the FINAL model's
+ * residuals (committee + chain adjustment + all correction stages), forced
+ * to bracket 1.0 so low <= estimate <= high.
  */
 export function fitLogLogRegression(snapshot: Snapshot): RegressionFit {
   const cohort = snapshot.protocols.filter(
@@ -549,6 +634,10 @@ export function fitLogLogRegression(snapshot: Snapshot): RegressionFit {
       offsets_l1: new Map(),
       chain_offsets: new Map(),
       chain_offset_list: [],
+      stage1_offsets: new Map(),
+      stage1_offset_list: [],
+      iter_offsets: [],
+      iter_offset_lists: [],
     };
   }
 
@@ -594,6 +683,10 @@ export function fitLogLogRegression(snapshot: Snapshot): RegressionFit {
     offsets_l1: offsetsL1,
     chain_offsets: new Map(),
     chain_offset_list: [],
+    stage1_offsets: new Map(),
+    stage1_offset_list: [],
+    iter_offsets: [],
+    iter_offset_lists: [],
   };
 
   // v4 primary-chain offsets: with chain_offsets still empty, predictModelB
@@ -604,7 +697,7 @@ export function fitLogLogRegression(snapshot: Snapshot): RegressionFit {
   for (let i = 0; i < n; i++) {
     const primaryChain = cohort[i]!.chains[0];
     if (primaryChain === undefined) continue;
-    const resid = ys[i]! - Math.log(predictModelB(fit, cohort[i]!.category ?? 'Uncategorized', cohort[i]!.tvl_usd, null));
+    const resid = ys[i]! - Math.log(predictModelB(fit, cohort[i]!.category ?? 'Uncategorized', cohort[i]!.tvl_usd, []));
     const arr = residByChain.get(primaryChain);
     if (arr === undefined) residByChain.set(primaryChain, [resid]);
     else arr.push(resid);
@@ -619,8 +712,63 @@ export function fitLogLogRegression(snapshot: Snapshot): RegressionFit {
     (a, b) => b.sample_size - a.sample_size || byCodeUnit(a.chain, b.chain),
   );
 
+  // v5 iterated median chain correction. Stage residuals are residuals of
+  // the running BLEND (blend_weight_a * log A + blend_weight_b * log B), so
+  // Model A is fitted on the cohort alone here — the same
+  // deriveCategoryMultiples({...snapshot, protocols: cohort}) pattern
+  // validateModels uses. predictModelB is the single source of truth for
+  // the running prediction: each stage's offsets are stored on the fit
+  // before the next stage's residuals are computed, so blendLogPred always
+  // reflects every stage fitted so far.
+  const { byCategory: cohortMultiples, globalMedian: cohortGlobalMedian } = deriveCategoryMultiples({
+    ...snapshot,
+    protocols: cohort,
+  });
+  const blendLogPred = (i: number): number => {
+    const p = cohort[i]!;
+    const multiple = cohortMultiples.get(p.category ?? 'Uncategorized')?.multiple ?? cohortGlobalMedian;
+    const logA = Math.log(p.tvl_usd * multiple);
+    const logB = Math.log(predictModelB(fit, p.category ?? 'Uncategorized', p.tvl_usd, p.chains));
+    return DEFAULT_CONFIG.blend_weight_a * logA + DEFAULT_CONFIG.blend_weight_b * logB;
+  };
+
+  // Stage 1: chains[0] keys only, shrunk upper-median residual, k=8, no
+  // clamp. Members with no listed chain contribute nothing.
+  const residByPrimary = new Map<string, number[]>();
+  for (let i = 0; i < n; i++) {
+    const primaryChain = cohort[i]!.chains[0];
+    if (primaryChain === undefined) continue;
+    const resid = ys[i]! - blendLogPred(i);
+    const arr = residByPrimary.get(primaryChain);
+    if (arr === undefined) residByPrimary.set(primaryChain, [resid]);
+    else arr.push(resid);
+  }
+  fit.stage1_offsets = shrunkMedianChainOffsets(residByPrimary, DEFAULT_CONFIG.stage1_prior_weight);
+  fit.stage1_offset_list = chainOffsetList(fit.stage1_offsets);
+
+  // Stages 2–9: eight identical passes keyed by EVERY chain in a member's
+  // chain list — the member's current blend residual is contributed once to
+  // each of its chains, then the shrunk upper median (k=8, no clamp) of each
+  // chain's residuals becomes that pass's offset map.
+  for (let pass = 0; pass < DEFAULT_CONFIG.iter_passes; pass++) {
+    const residByAnyChain = new Map<string, number[]>();
+    for (let i = 0; i < n; i++) {
+      if (cohort[i]!.chains.length === 0) continue;
+      const resid = ys[i]! - blendLogPred(i);
+      for (const chain of cohort[i]!.chains) {
+        const arr = residByAnyChain.get(chain);
+        if (arr === undefined) residByAnyChain.set(chain, [resid]);
+        else arr.push(resid);
+      }
+    }
+    const passOffsets = shrunkMedianChainOffsets(residByAnyChain, DEFAULT_CONFIG.iter_prior_weight);
+    fit.iter_offsets.push(passOffsets);
+    fit.iter_offset_lists.push(chainOffsetList(passOffsets));
+  }
+
+  // Confidence band from the FINAL model's residuals (all stages fitted).
   const fullResiduals = cohort.map(
-    (p, i) => ys[i]! - Math.log(predictModelB(fit, p.category ?? 'Uncategorized', p.tvl_usd, p.chains[0] ?? null)),
+    (p, i) => ys[i]! - Math.log(predictModelB(fit, p.category ?? 'Uncategorized', p.tvl_usd, p.chains)),
   );
   const sortedResid = [...fullResiduals].sort((a, b) => a - b);
   fit.band_low_mult = round4(Math.min(1, Math.exp(quantileSorted(sortedResid, 0.1))));
@@ -633,9 +781,17 @@ export function fitLogLogRegression(snapshot: Snapshot): RegressionFit {
  * three component values (OLS + mean offsets, OLS + median offsets,
  * L1 + mean offsets), each exp(line + category offset), then shifted in log
  * space by chain_weight × the primary-chain offset (chains[0]) fitted from
- * the committee's cohort residuals. A null or unseen primary chain adds 0.
+ * the committee's cohort residuals (an unseen primary chain adds 0), and
+ * finally by the v5 iterated median chain correction: the accumulated
+ * blend-space adjustment — stage1_weight × the stage-1 offset of chains[0],
+ * plus, for each of the eight iteration passes, iter_weight × the mean of
+ * that pass's offsets across the protocol's own chain list (unseen chains
+ * count 0 in the mean; an empty chain list adds 0) — folded into Model B by
+ * dividing by blend_weight_b, so that the shipped blend
+ * (blend_weight_a * log A + blend_weight_b * log B) reproduces the
+ * research pipeline's sequential stage adjustments exactly.
  */
-export function predictModelB(fit: RegressionFit, categoryKey: string, tvlUsd: number, primaryChain: string | null): number {
+export function predictModelB(fit: RegressionFit, categoryKey: string, tvlUsd: number, chains: string[]): number {
   if (!(tvlUsd > 0)) return 0;
   const x = Math.log(tvlUsd);
   const offMean = fit.offsets.get(categoryKey)?.offset ?? 0;
@@ -646,8 +802,20 @@ export function predictModelB(fit: RegressionFit, categoryKey: string, tvlUsd: n
       (fit.intercept + offMedian + fit.slope * x) +
       (fit.l1_intercept + offL1 + fit.l1_slope * x)) /
     3;
+  const primaryChain = chains[0] ?? null;
   const chainOffset = primaryChain === null ? 0 : (fit.chain_offsets.get(primaryChain)?.offset ?? 0);
-  return Math.exp(committee + DEFAULT_CONFIG.chain_weight * chainOffset);
+  let stageAdj = 0;
+  if (primaryChain !== null) {
+    stageAdj += DEFAULT_CONFIG.stage1_weight * (fit.stage1_offsets.get(primaryChain)?.offset ?? 0);
+  }
+  if (chains.length > 0) {
+    for (const passOffsets of fit.iter_offsets) {
+      let sum = 0;
+      for (const chain of chains) sum += passOffsets.get(chain)?.offset ?? 0;
+      stageAdj += DEFAULT_CONFIG.iter_weight * (sum / chains.length);
+    }
+  }
+  return Math.exp(committee + DEFAULT_CONFIG.chain_weight * chainOffset + stageAdj / DEFAULT_CONFIG.blend_weight_b);
 }
 
 /** Smooth bounded 7-day momentum multiplier: 1 + 0.35 * tanh(clamped_change_7d / 45). */
@@ -692,7 +860,7 @@ export function validateModels(snapshot: Snapshot): { folds: number; cohort_size
     for (const p of test) {
       const truth = Math.log(p.mcap_usd!);
       const aVal = p.tvl_usd * (byCategory.get(p.category ?? 'Uncategorized')?.multiple ?? globalMedian);
-      const bVal = predictModelB(reg, p.category ?? 'Uncategorized', p.tvl_usd, p.chains[0] ?? null);
+      const bVal = predictModelB(reg, p.category ?? 'Uncategorized', p.tvl_usd, p.chains);
       const blend = Math.exp(
         DEFAULT_CONFIG.blend_weight_a * Math.log(aVal) + DEFAULT_CONFIG.blend_weight_b * Math.log(bVal),
       );
@@ -734,12 +902,13 @@ export function evaluateProtocol(
   const ageDays = computeAgeDays(asOf, protocol.listed_at);
   const { effectiveAge, factor: maturityFactor } = computeMaturityFactor(ageDays);
 
-  // Model A: sector multiple applied to TVL. Model B: the v4 committee of
-  // log-log fits plus the primary-chain adjustment (see predictModelB).
-  // Blend geometrically by config weights.
+  // Model A: sector multiple applied to TVL. Model B: the v5 committee of
+  // log-log fits plus the primary-chain adjustment and the iterated median
+  // chain correction (see predictModelB). Blend geometrically by config
+  // weights.
   const modelAValue = protocol.tvl_usd * catMult;
   const modelBValue =
-    protocol.tvl_usd > 0 ? predictModelB(regression, catKey, protocol.tvl_usd, protocol.chains[0] ?? null) : modelAValue;
+    protocol.tvl_usd > 0 ? predictModelB(regression, catKey, protocol.tvl_usd, protocol.chains) : modelAValue;
   const wA = DEFAULT_CONFIG.blend_weight_a;
   const wB = DEFAULT_CONFIG.blend_weight_b;
   const blended =
@@ -1241,6 +1410,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       band_high_mult: regression.band_high_mult,
       category_offsets: regression.offset_list,
       chain_offsets: regression.chain_offset_list,
+      stage1_chain_offsets: regression.stage1_offset_list,
+      iter_chain_offsets: regression.iter_offset_lists,
       l1_intercept: regression.l1_intercept,
       l1_slope: regression.l1_slope,
     },
